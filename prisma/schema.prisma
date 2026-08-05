@@ -1,0 +1,505 @@
+// ==========================================================================
+// Gestão de Direitos de Imagem — modelo de dados (Seção 6 do escopo)
+//
+// NOTA SOBRE O PROVIDER: o MVP local usa SQLite porque a máquina de
+// desenvolvimento não possui Docker. Por isso os "enums" são campos String
+// validados na aplicação (src/lib/domain/enums.ts + Zod) — SQLite não
+// suporta enums nativos no Prisma. Ao migrar para PostgreSQL (produção),
+// basta trocar o provider e, se desejado, promover os campos a enums.
+//
+// Datas: sempre gravadas em UTC. Exibição no fuso da organização.
+// ==========================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// --------------------------------------------------------------------------
+// Organização e unidades
+// --------------------------------------------------------------------------
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  timezone  String   @default("America/Sao_Paulo")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  units         SchoolUnit[]
+  users         User[]
+  termTemplates ConsentTermTemplate[]
+  purposes      ConsentPurpose[]
+}
+
+model SchoolUnit {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  code           String // usado na estrutura de pastas do armazenamento
+  brandLogoPath  String? // logo da marca da unidade (ex.: /marcas/semeador.png)
+  city           String?
+  active         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization     @relation(fields: [organizationId], references: [id])
+  people       Person[]
+  events       PhotoEvent[]
+  roles        RoleAssignment[]
+
+  @@unique([organizationId, code])
+}
+
+// --------------------------------------------------------------------------
+// Usuários do painel e RBAC
+// --------------------------------------------------------------------------
+
+model User {
+  id             String    @id @default(cuid())
+  organizationId String
+  name           String
+  email          String    @unique
+  // Hash bcrypt — apenas para o modo local. Em produção: Microsoft Entra ID.
+  passwordHash   String?
+  active         Boolean   @default(true)
+  lastLoginAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization    Organization     @relation(fields: [organizationId], references: [id])
+  roles           RoleAssignment[]
+  reviewTasks     ReviewTask[]     @relation("ReviewAssignee")
+  faceReviews     FaceMatch[]      @relation("FaceReviewer")
+  eventsCreated   PhotoEvent[]     @relation("EventResponsible")
+  photosUploaded  PhotoAsset[]     @relation("PhotoUploader")
+  notifications   Notification[]
+  auditLogs       AuditLog[]
+}
+
+// Papel atribuído a um usuário; schoolUnitId nulo = papel em toda a organização.
+// Valores de role: SUPER_ADMIN | ORGANIZATION_ADMIN | UNIT_ADMIN |
+// LEGAL_REVIEWER | PHOTO_MANAGER | PHOTOGRAPHER | REVIEWER | VIEWER
+model RoleAssignment {
+  id           String  @id @default(cuid())
+  userId       String
+  role         String
+  schoolUnitId String?
+
+  user User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  unit SchoolUnit? @relation(fields: [schoolUnitId], references: [id])
+
+  @@unique([userId, role, schoolUnitId])
+}
+
+// --------------------------------------------------------------------------
+// Pessoas
+// --------------------------------------------------------------------------
+
+// Pessoa física fotografável: aluno, responsável, funcionário ou membro de equipe.
+// type: STUDENT | GUARDIAN | EMPLOYEE | TEAM_MEMBER
+model Person {
+  id           String    @id @default(cuid())
+  schoolUnitId String
+  type         String
+  fullName     String
+  birthDate    DateTime?
+  document     String? // CPF/RG — dado pessoal, nunca logar
+  email        String?
+  phone        String?
+  active       Boolean   @default(true)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  unit           SchoolUnit            @relation(fields: [schoolUnitId], references: [id])
+  student        Student?
+  guardian       Guardian?
+  employee       Employee?
+  authorizations ConsentAuthorization[] @relation("AuthorizedPerson")
+  faceProfiles   FaceProfile[]
+  faceMatches    FaceMatch[]            @relation("CandidatePerson")
+}
+
+model Student {
+  id             String  @id @default(cuid())
+  personId       String  @unique
+  enrollmentCode String? // matrícula
+  grade          String? // série/turma
+  className      String?
+
+  person    Person                        @relation(fields: [personId], references: [id], onDelete: Cascade)
+  guardians GuardianStudentRelationship[]
+}
+
+model Guardian {
+  id       String @id @default(cuid())
+  personId String @unique
+
+  person   Person                        @relation(fields: [personId], references: [id], onDelete: Cascade)
+  students GuardianStudentRelationship[]
+  consents ConsentAuthorization[]        @relation("LegalGuardian")
+}
+
+model Employee {
+  id       String  @id @default(cuid())
+  personId String  @unique
+  jobTitle String?
+  team     String?
+
+  person Person @relation(fields: [personId], references: [id], onDelete: Cascade)
+}
+
+// kinship: MOTHER | FATHER | LEGAL_GUARDIAN | OTHER
+model GuardianStudentRelationship {
+  id         String @id @default(cuid())
+  guardianId String
+  studentId  String
+  kinship    String
+
+  guardian Guardian @relation(fields: [guardianId], references: [id], onDelete: Cascade)
+  student  Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([guardianId, studentId])
+}
+
+// --------------------------------------------------------------------------
+// Termos de autorização e consentimento
+// --------------------------------------------------------------------------
+
+model ConsentTermTemplate {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  description    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization         @relation(fields: [organizationId], references: [id])
+  versions     ConsentTermVersion[]
+}
+
+// Versões são IMUTÁVEIS depois de publicadas (nunca sobrescrever).
+// status: DRAFT | PUBLISHED | ARCHIVED
+model ConsentTermVersion {
+  id           String    @id @default(cuid())
+  templateId   String
+  version      Int
+  title        String
+  bodyMarkdown String // texto integral do termo
+  contentHash  String // SHA-256 do conteúdo — prova de qual texto foi aceito
+  status       String    @default("DRAFT")
+  publishedAt  DateTime?
+  createdAt    DateTime  @default(now())
+
+  template       ConsentTermTemplate    @relation(fields: [templateId], references: [id])
+  authorizations ConsentAuthorization[]
+
+  @@unique([templateId, version])
+}
+
+// Catálogo de finalidades (ex.: site institucional, redes sociais, mural interno).
+model ConsentPurpose {
+  id             String  @id @default(cuid())
+  organizationId String
+  code           String
+  label          String
+  description    String?
+  active         Boolean @default(true)
+
+  organization Organization                    @relation(fields: [organizationId], references: [id])
+  grants       ConsentAuthorizationPurpose[]
+  evaluations  PhotoPermissionEvaluation[]
+  events       PhotoEvent[]
+
+  @@unique([organizationId, code])
+}
+
+// Autorização de uso de imagem. Uma pessoa pode ter várias ao longo do tempo.
+// status: DRAFT | PENDING_SIGNATURE | ACTIVE | EXPIRED | REVOKED | REJECTED | SUPERSEDED
+model ConsentAuthorization {
+  id              String    @id @default(cuid())
+  personId        String
+  guardianId      String? // responsável legal, quando aplicável (menores)
+  termVersionId   String
+  status          String    @default("DRAFT")
+  startDate       DateTime
+  endDate         DateTime
+  channelsJson    Json? // canais autorizados: ["site","redes_sociais",...]
+  restrictions    String? // restrições declaradas pelo responsável
+  signedAt        DateTime?
+  signerIp        String?
+  signerUserAgent String?
+  documentHash    String? // hash do termo aceito (conteúdo + dados do aceite)
+  signToken       String?   @unique // token da página pública de assinatura
+  signTokenExpiry DateTime?
+  revokedAt       DateTime?
+  revokeReason    String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  person      Person                        @relation("AuthorizedPerson", fields: [personId], references: [id])
+  guardian    Guardian?                     @relation("LegalGuardian", fields: [guardianId], references: [id])
+  termVersion ConsentTermVersion            @relation(fields: [termVersionId], references: [id])
+  purposes    ConsentAuthorizationPurpose[]
+  evidences   ConsentEvidence[]
+  revocations ConsentRevocation[]
+
+  @@index([personId, status])
+  @@index([status, endDate])
+}
+
+model ConsentAuthorizationPurpose {
+  id              String @id @default(cuid())
+  authorizationId String
+  purposeId       String
+
+  authorization ConsentAuthorization @relation(fields: [authorizationId], references: [id], onDelete: Cascade)
+  purpose       ConsentPurpose       @relation(fields: [purposeId], references: [id])
+
+  @@unique([authorizationId, purposeId])
+}
+
+// Evidência do aceite: IP, user-agent, hash, recibo, imagem da assinatura etc.
+// type: ACCEPT_METADATA | SIGNATURE_IMAGE | RECEIPT | FACE_REFERENCE_CAPTURE
+model ConsentEvidence {
+  id              String   @id @default(cuid())
+  authorizationId String
+  type            String
+  dataJson        Json // metadados (sem biometria em texto claro)
+  storagePath     String? // arquivo associado (assinatura desenhada, recibo)
+  sha256          String
+  createdAt       DateTime @default(now())
+
+  authorization ConsentAuthorization @relation(fields: [authorizationId], references: [id], onDelete: Cascade)
+}
+
+model ConsentRevocation {
+  id              String   @id @default(cuid())
+  authorizationId String
+  reason          String
+  requestedBy     String // quem solicitou (nome/vínculo) — texto livre no MVP
+  requestChannel  String? // presencial, e-mail, portal do titular...
+  createdAt       DateTime @default(now())
+
+  authorization ConsentAuthorization @relation(fields: [authorizationId], references: [id])
+}
+
+// --------------------------------------------------------------------------
+// Rostos de referência
+// --------------------------------------------------------------------------
+
+// Perfil facial de uma pessoa em um provedor (mock local ou Azure AI Face).
+// status: PENDING | ENROLLED | FAILED | DISABLED
+model FaceProfile {
+  id         String   @id @default(cuid())
+  personId   String
+  provider   String // mock | azure
+  externalId String? // id retornado pelo provedor — nunca armazenar template bruto
+  status     String   @default("PENDING")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  person     Person          @relation(fields: [personId], references: [id], onDelete: Cascade)
+  references FaceReference[]
+}
+
+// Foto de referência capturada no fluxo de assinatura (dado sensível — LGPD).
+// source: SIGNATURE_FLOW | ADMIN_UPLOAD
+model FaceReference {
+  id            String   @id @default(cuid())
+  faceProfileId String
+  storagePath   String
+  sha256        String
+  source        String
+  capturedAt    DateTime @default(now())
+
+  faceProfile FaceProfile @relation(fields: [faceProfileId], references: [id], onDelete: Cascade)
+}
+
+// --------------------------------------------------------------------------
+// Eventos e fotografias
+// --------------------------------------------------------------------------
+
+// category: ESP (esporte) | EVE (evento) | APR (apresentação) | CAM (campanha) | SES (sessão)
+model PhotoEvent {
+  id                String   @id @default(cuid())
+  schoolUnitId      String
+  code              String   @unique // {CATEGORIA}-{ANO}-{SEQUENCIAL} ex.: ESP-2026-00042
+  title             String
+  description       String?
+  category          String
+  eventDate         DateTime
+  responsibleUserId String
+  defaultPurposeId  String? // finalidade prevista do evento
+  tagsJson          Json? // etiquetas: ["futsal","fund2",...]
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  unit           SchoolUnit      @relation(fields: [schoolUnitId], references: [id])
+  responsible    User            @relation("EventResponsible", fields: [responsibleUserId], references: [id])
+  defaultPurpose ConsentPurpose? @relation(fields: [defaultPurposeId], references: [id])
+  photos         PhotoAsset[]
+}
+
+// status: UPLOADED | PROCESSING | REVIEW_REQUIRED | AUTHORIZED |
+//         PARTIALLY_AUTHORIZED | BLOCKED | NO_FACE_DETECTED |
+//         UNIDENTIFIED_FACE | PROCESSING_ERROR
+model PhotoAsset {
+  id               String    @id @default(cuid())
+  eventId          String
+  originalFilename String
+  storagePath      String // original (nome aleatório, nunca o nome enviado)
+  thumbnailPath    String?
+  mimeType         String
+  sizeBytes        Int
+  sha256           String // deduplicação por evento
+  status           String    @default("UPLOADED")
+  statusReason     String? // motivo (ex.: pessoa X com termo vencido)
+  uploadedById     String
+  uploadedAt       DateTime  @default(now())
+  processedAt      DateTime?
+
+  event         PhotoEvent                  @relation(fields: [eventId], references: [id])
+  uploadedBy    User                        @relation("PhotoUploader", fields: [uploadedById], references: [id])
+  detectedFaces DetectedFace[]
+  evaluations   PhotoPermissionEvaluation[]
+  reviewTasks   ReviewTask[]
+
+  @@unique([eventId, sha256]) // upload duplicado no mesmo evento é rejeitado
+  @@index([status])
+}
+
+model DetectedFace {
+  id           String   @id @default(cuid())
+  photoAssetId String
+  provider     String
+  boundingBox  Json // {x,y,w,h} relativos (0..1) sobre a imagem original
+  detectedAt   DateTime @default(now())
+
+  photoAsset PhotoAsset  @relation(fields: [photoAssetId], references: [id], onDelete: Cascade)
+  matches    FaceMatch[]
+  reviewTasks ReviewTask[]
+}
+
+// Correspondência rosto -> pessoa. Nunca decide sozinha (Seção 9).
+// autoDecision: PROBABLE_MATCH | NEEDS_REVIEW | NO_MATCH
+// humanDecision: CONFIRMED | REJECTED | null (pendente)
+model FaceMatch {
+  id                String    @id @default(cuid())
+  detectedFaceId    String
+  candidatePersonId String?
+  provider          String
+  externalId        String?
+  confidenceScore   Float
+  modelVersion      String
+  processedAt       DateTime  @default(now())
+  autoDecision      String
+  humanDecision     String?
+  reviewedById      String?
+  reviewedAt        DateTime?
+
+  detectedFace    DetectedFace @relation(fields: [detectedFaceId], references: [id], onDelete: Cascade)
+  candidatePerson Person?      @relation("CandidatePerson", fields: [candidatePersonId], references: [id])
+  reviewedBy      User?        @relation("FaceReviewer", fields: [reviewedById], references: [id])
+}
+
+// Resultado consolidado da avaliação de permissão de uma foto p/ uma finalidade.
+// result: AUTHORIZED | PARTIALLY_AUTHORIZED | BLOCKED | REVIEW_REQUIRED |
+//         NO_FACE_DETECTED | UNIDENTIFIED_FACE
+// triggeredBy: UPLOAD | EXPIRY_JOB | REVOCATION | MANUAL | REVIEW
+model PhotoPermissionEvaluation {
+  id           String   @id @default(cuid())
+  photoAssetId String
+  purposeId    String?
+  result       String
+  detailsJson  Json // por pessoa: autorizada? por quê? qual autorização?
+  triggeredBy  String
+  evaluatedAt  DateTime @default(now())
+
+  photoAsset PhotoAsset      @relation(fields: [photoAssetId], references: [id], onDelete: Cascade)
+  purpose    ConsentPurpose? @relation(fields: [purposeId], references: [id])
+}
+
+// --------------------------------------------------------------------------
+// Operação: revisão, notificações, auditoria e fila
+// --------------------------------------------------------------------------
+
+// type: FACE_MATCH_REVIEW | UNIDENTIFIED_FACE | BLOCKED_PHOTO_CROP | CONSENT_CONFLICT
+// status: OPEN | IN_PROGRESS | RESOLVED | DISMISSED
+model ReviewTask {
+  id             String    @id @default(cuid())
+  type           String
+  status         String    @default("OPEN")
+  photoAssetId   String?
+  detectedFaceId String?
+  assignedToId   String?
+  resolution     String?
+  createdAt      DateTime  @default(now())
+  resolvedAt     DateTime?
+
+  photoAsset   PhotoAsset?   @relation(fields: [photoAssetId], references: [id])
+  detectedFace DetectedFace? @relation(fields: [detectedFaceId], references: [id])
+  assignedTo   User?         @relation("ReviewAssignee", fields: [assignedToId], references: [id])
+
+  @@index([status, type])
+}
+
+// type: CONSENT_EXPIRING | CONSENT_EXPIRED | CONSENT_REVOKED | PHOTO_BLOCKED |
+//       REVIEW_PENDING | PROCESSING_FAILED | SYSTEM
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String?
+  type      String
+  title     String
+  body      String
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([userId, readAt])
+}
+
+// Trilha de auditoria — APPEND-ONLY: a aplicação nunca atualiza nem apaga.
+// actorType: USER | GUARDIAN_PUBLIC | SYSTEM
+model AuditLog {
+  id           String   @id @default(cuid())
+  actorUserId  String?
+  actorType    String
+  action       String // ex.: LOGIN, CONSENT_SIGNED, PHOTO_BLOCKED, EXPIRY_JOB_RUN
+  entityType   String?
+  entityId     String?
+  metadataJson Json? // nunca conter biometria, documentos ou termos integrais
+  ip           String?
+  createdAt    DateTime @default(now())
+
+  actor User? @relation(fields: [actorUserId], references: [id])
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}
+
+// Fila persistida em banco (DatabaseQueueProvider).
+// type: PHOTO_PROCESS | CONSENT_EXPIRY_SCAN | PHOTO_REEVALUATE | NOTIFY
+// status: PENDING | RUNNING | DONE | FAILED | DEAD
+model ProcessingJob {
+  id             String    @id @default(cuid())
+  type           String
+  payloadJson    Json
+  status         String    @default("PENDING")
+  attempts       Int       @default(0)
+  maxAttempts    Int       @default(3)
+  idempotencyKey String?   @unique
+  runAt          DateTime  @default(now())
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  lastError      String?
+  createdAt      DateTime  @default(now())
+
+  @@index([status, runAt])
+}
